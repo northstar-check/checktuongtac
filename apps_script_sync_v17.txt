@@ -1,0 +1,752 @@
+/**
+ * ============================================================================
+ * NORTH STAR V17 — GOOGLE SHEETS -> SUPABASE 1-CLICK SYNC (Apps Script)
+ * Khớp 100% bảng public.hdi_datasets của index.html V17:
+ *   Cột: id ("main" | "preview"), version_label, payload, updated_by, updated_at
+ * ============================================================================
+ * Cách cài đặt:
+ *   1. Trên Google Sheets (file CSDL Master), chọn: Tiện ích mở rộng -> Apps Script.
+ *   2. Xóa toàn bộ code mẫu trong Code.gs, dán toàn bộ file này vào và bấm Lưu (Ctrl+S).
+ *   3. Tải lại trang Google Sheets (F5) -> Xuất hiện menu "NORTH STAR · Đồng bộ Web".
+ *   4. Bấm "4. Cài đặt kết nối Supabase" -> nhập Project URL và service_role / secret key
+ *      (lưu bảo mật trong Script Properties của Google Apps Script, không lộ ra web).
+ *   5. Sau khi sửa dữ liệu trên Sheets -> bấm "1. Kiểm tra cột KIEM_TRA"
+ *      -> bấm "2. Đồng bộ lên Web (Bản chính · main)" là web V17 tự nhận dữ liệu mới
+ *      (tốn 0 credit Netlify, không cần deploy lại code).
+ */
+
+const SUPABASE_TABLE = "hdi_datasets";
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("NORTH STAR · Đồng bộ Web")
+    .addItem("1. Kiểm tra cột KIEM_TRA trước khi đẩy", "menuCheckIntegrity")
+    .addSeparator()
+    .addItem("2. Đồng bộ lên Web (Bản chính · main)", "menuPushMain")
+    .addItem("3. Đẩy bản thử nghiệm (preview · ?preview=1)", "menuPushPreview")
+    .addSeparator()
+    .addItem("4. Cài đặt kết nối Supabase", "menuConfigureSupabase")
+    .addToUi();
+}
+
+/* ==================== CÀI ĐẶT KẾT NỐI SUPABASE ==================== */
+function menuConfigureSupabase() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+
+  const curUrl = props.getProperty("SUPABASE_URL") || "";
+  const urlResp = ui.prompt(
+    "Bước 1/2: Nhập Supabase Project URL",
+    "Ví dụ: https://abcdefghijkl.supabase.co" + (curUrl ? "\n(Hiện tại: " + curUrl + ")" : ""),
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (urlResp.getSelectedButton() !== ui.Button.OK) return;
+  const newUrl = urlResp.getResponseText().trim().replace(/\/+$/, "");
+  if (!newUrl || !/^https:\/\/.+\.supabase\.co$/i.test(newUrl)) {
+    ui.alert("URL chưa đúng định dạng https://xxxx.supabase.co. Vui lòng thử lại.");
+    return;
+  }
+
+  const keyResp = ui.prompt(
+    "Bước 2/2: Nhập Supabase service_role / secret key",
+    "Lấy trong Supabase -> Project Settings -> API Keys.\nKey này chỉ lưu nội bộ trong Google Apps Script để có quyền GHI qua RLS.",
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (keyResp.getSelectedButton() !== ui.Button.OK) return;
+  const newKey = keyResp.getResponseText().trim();
+  if (!newKey) {
+    ui.alert("Bạn chưa nhập API key.");
+    return;
+  }
+
+  props.setProperty("SUPABASE_URL", newUrl);
+  props.setProperty("SUPABASE_SERVICE_ROLE_KEY", newKey);
+  ui.alert("✓ Đã lưu cấu hình Supabase thành công!\nBạn có thể bấm '2. Đồng bộ lên Web (Bản chính · main)' ngay bây giờ.");
+}
+
+/* ==================== MENU ACTIONS ==================== */
+function menuCheckIntegrity() {
+  const ui = SpreadsheetApp.getUi();
+  const report = runIntegrityCheck_();
+  if (!report.issues.length) {
+    ui.alert(
+      "✔ Sẵn sàng đồng bộ lên Web V17!",
+      "Toàn bộ các dòng dữ liệu có cột KIEM_TRA đều đạt ✔ OK.\n\n" +
+        "Thống kê dự kiến đẩy lên web:\n" +
+        "• Thuốc đơn active (01): " + report.stats.drugs + "\n" +
+        "• Biệt dược FDC active (01b): " + report.stats.drugCombos + "\n" +
+        "• Dược liệu đơn active (02): " + report.stats.herbs + "\n" +
+        "• Chế phẩm TPBVSK active (02b): " + report.stats.herbProducts + "\n" +
+        "• Bài thuốc YHCT (02c): " + report.stats.tcmFormulas + "\n" +
+        "• Cặp Trực tiếp (04): " + report.stats.direct + "\n" +
+        "• Cặp Gián tiếp (04b): " + report.stats.indirect + "\n" +
+        "• Nguyên phương YHCT (04c): " + report.stats.tcmDirect + "\n" +
+        "• Quy tắc tình trạng (06): " + report.stats.condRules,
+      ui.ButtonSet.OK
+    );
+  } else {
+    ui.alert(
+      "⚠ Phát hiện " + report.issues.length + " dòng chưa đạt ✔ OK",
+      "Vui lòng rà lại các dòng sau trước khi đẩy bản chính (main):\n\n" +
+        report.issues.slice(0, 20).join("\n") +
+        (report.issues.length > 20 ? "\n... và " + (report.issues.length - 20) + " dòng khác." : ""),
+      ui.ButtonSet.OK
+    );
+  }
+}
+
+function menuPushMain() {
+  pushToSupabase_("main", true);
+}
+
+function menuPushPreview() {
+  pushToSupabase_("preview", false);
+}
+
+/* ==================== PUSH ENGINE (KHỚP 100% BẢNG V17) ==================== */
+function pushToSupabase_(targetRowId, strictCheck) {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  const baseUrl = (props.getProperty("SUPABASE_URL") || "").trim().replace(/\/+$/, "");
+  const serviceKey = (props.getProperty("SUPABASE_SERVICE_ROLE_KEY") || "").trim();
+
+  if (!baseUrl || !serviceKey) {
+    ui.alert("Chưa cài đặt kết nối Supabase.\nHãy bấm 'NORTH STAR · Đồng bộ Web -> 4. Cài đặt kết nối Supabase' trước.");
+    return;
+  }
+
+  const check = runIntegrityCheck_();
+  if (strictCheck && check.issues.length > 0) {
+    const resp = ui.alert(
+      "⚠ Phát hiện " + check.issues.length + " dòng chưa đạt ✔ OK",
+      "Các dòng sau đang lỗi ở cột KIEM_TRA:\n" +
+        check.issues.slice(0, 12).join("\n") +
+        "\n\nBạn có CHẮC CHẮN vẫn muốn đẩy lên bản chính (main) không?\n(Khuyến nghị: chọn NO để sửa xong hoặc dùng '3. Đẩy bản thử nghiệm preview')",
+      ui.ButtonSet.YES_NO
+    );
+    if (resp !== ui.Button.YES) return;
+  }
+
+  const defaultVer = "v17." + Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "Asia/Ho_Chi_Minh", "MMdd-HHmm");
+  const verResp = ui.prompt(
+    "Đặt nhãn phiên bản hiển thị (" + targetRowId.toUpperCase() + ")",
+    "Để trống để dùng mặc định: " + defaultVer + "\n(Ví dụ: v17.2 - Bổ sung 3 cặp Nhân sâm)",
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (verResp.getSelectedButton() !== ui.Button.OK) return;
+  const versionLabel = verResp.getResponseText().trim() || defaultVer;
+
+  SpreadsheetApp.getActiveSpreadsheet().toast("Đang gom dữ liệu từ các sheet...", "NORTH STAR Sync", 5);
+  const payload = buildMasterPayloadV17_(targetRowId === "preview");
+  const nowIso = new Date().toISOString();
+
+  // Đúng 5 cột chuẩn của bảng public.hdi_datasets trong V17
+  const bodyObj = {
+    id: targetRowId,
+    version_label: versionLabel,
+    payload: payload,
+    updated_by: Session.getActiveUser().getEmail() || "google_sheets_sync",
+    updated_at: nowIso
+  };
+
+  const endpoint = baseUrl + "/rest/v1/" + SUPABASE_TABLE + "?on_conflict=id";
+  const options = {
+    method: "post",
+    contentType: "application/json",
+    headers: {
+      apikey: serviceKey,
+      Prefer: "resolution=merge-duplicates,return=minimal"
+    },
+    payload: JSON.stringify(bodyObj),
+    muteHttpExceptions: true
+  };
+
+  SpreadsheetApp.getActiveSpreadsheet().toast("Đang đẩy dữ liệu lên Supabase (" + targetRowId + ")...", "NORTH STAR Sync", 5);
+  const resp = UrlFetchApp.fetch(endpoint, options);
+  const code = resp.getResponseCode();
+
+  if (code >= 200 && code < 300) {
+    const c = payload.metadata.counts;
+    SpreadsheetApp.getActiveSpreadsheet().toast("✓ Đồng bộ Supabase thành công!", "NORTH STAR Sync", 4);
+    ui.alert(
+      "✓ Đồng bộ lên Web V17 thành công (" + targetRowId.toUpperCase() + ")",
+      "Nhãn phiên bản: " + versionLabel + "\n" +
+        "• Thuốc đơn: " + c.drugs_single_active + " | Biệt dược FDC: " + c.drug_combos_fdc_active + "\n" +
+        "• Dược liệu đơn: " + c.herbs_single_active + " | TPBVSK: " + c.herb_products_active + " | YHCT: " + c.tcm_formulas_active + "\n" +
+        "• Tầng 1 Trực tiếp (04): " + c.direct_interactions_tier1 + " cặp\n" +
+        "• Tầng 2 Gián tiếp (04b): " + c.indirect_interactions_tier2 + " cặp\n" +
+        "• Nguyên phương YHCT (04c): " + c.tcm_direct_interactions_04c + " cặp\n" +
+        "• Quy tắc tình trạng (06): " + c.condition_rules_06 + " quy tắc\n" +
+        "• Tổng cặp tra cứu: " + c.total_lookup_pairs + " cặp\n\n" +
+        (targetRowId === "preview"
+          ? "Mở web với đuôi ?preview=1 để kiểm tra bản thử nghiệm."
+          : "Mở lại trang web (F5) để thấy dữ liệu mới ngay lập tức (0 credit Netlify)."),
+      ui.ButtonSet.OK
+    );
+  } else {
+    ui.alert(
+      "✕ Lỗi đẩy dữ liệu lên Supabase (HTTP " + code + ")",
+      "Chi tiết phản hồi từ Supabase:\n" + resp.getContentText().slice(0, 800),
+      ui.ButtonSet.OK
+    );
+  }
+}
+
+/* ==================== HELPERS ==================== */
+function normalizeVi_(str) {
+  return (str || "")
+    .toString()
+    .trim()
+    .toLowerCase()
+    .replace(/đ/g, "d")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ");
+}
+
+function splitList_(val, sepRegex) {
+  const s = (val || "").toString().trim();
+  if (!s) return [];
+  return s
+    .split(sepRegex || /[;|]/)
+    .map(function (x) { return x.trim(); })
+    .filter(function (x) { return x && !/^không\b/i.test(x); });
+}
+
+function readSheetObjects_(sheetName) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName(sheetName);
+  if (!sh) return [];
+  const data = sh.getDataRange().getDisplayValues();
+  if (data.length < 2) return [];
+
+  // Dòng 2 là header chuẩn của CSDL Master (dòng 1 là tiêu đề, dòng 3 là chú thích cột, dòng 4+ là dữ liệu)
+  let hdrIdx = 1;
+  let dataStart = 3;
+  const row2Joined = data[1].join("|");
+  if (!/(drug_id|combo_id|herb_id|herb_combo_id|tcm_id|paper_id|interaction_id|indirect_id|rule_id)/.test(row2Joined)) {
+    hdrIdx = 0;
+    dataStart = 1;
+  }
+
+  const headers = data[hdrIdx].map(function (h) { return h.toString().trim(); });
+  const rows = [];
+  for (let r = dataStart; r < data.length; r++) {
+    const rowArr = data[r];
+    const hasAny = rowArr.some(function (cell) { return cell.toString().trim() !== ""; });
+    if (!hasAny) continue;
+    const obj = { _rowNum: r + 1 };
+    for (let c = 0; c < headers.length; c++) {
+      if (headers[c]) obj[headers[c]] = (rowArr[c] || "").toString().trim();
+    }
+    rows.push(obj);
+  }
+  return rows;
+}
+
+function buildUiBadge_(alertLevel, evidenceLevel) {
+  const al = (alertLevel || "GRAY").toUpperCase().trim();
+  const ev = (evidenceLevel || "").toUpperCase().trim();
+
+  if (al === "RED") {
+    return {
+      color_group: "RED",
+      color_variant: "RED",
+      badge_label_vi: "ĐỎ — Tránh phối hợp / Nguy cơ cao (Mức " + (ev || "A") + ")",
+      hex_bg: "#FEE2E2",
+      hex_border: "#DC2626",
+      hex_text: "#991B1B",
+      sort_rank: 1
+    };
+  }
+  if (al === "YELLOW") {
+    return {
+      color_group: "YELLOW",
+      color_variant: "YELLOW",
+      badge_label_vi: "VÀNG — Thận trọng / Theo dõi sát (Mức " + (ev || "A") + ")",
+      hex_bg: "#FEF3C7",
+      hex_border: "#D97706",
+      hex_text: "#92400E",
+      sort_rank: 2
+    };
+  }
+  if (al === "GREEN") {
+    return {
+      color_group: "GREEN",
+      color_variant: "GREEN",
+      badge_label_vi: "XANH LÁ — An toàn / Bằng chứng âm tính (Mức " + (ev || "A") + ")",
+      hex_bg: "#DCFCE7",
+      hex_border: "#16A34A",
+      hex_text: "#166534",
+      sort_rank: 4
+    };
+  }
+  if (ev === "C") {
+    return {
+      color_group: "GRAY",
+      color_variant: "GRAY_DARK_PRECLINICAL",
+      badge_label_vi: "XÁM ĐẬM — Tương tác tiền lâm sàng (Mức C)",
+      hex_bg: "#334155",
+      hex_border: "#1E293B",
+      hex_text: "#FFFFFF",
+      sort_rank: 3
+    };
+  }
+  return {
+    color_group: "GRAY",
+    color_variant: "GRAY_LIGHT_NO_DATA",
+    badge_label_vi: "XÁM NHẠT — Chưa có dữ liệu tương tác (N/A)",
+    hex_bg: "#F1F5F9",
+    hex_border: "#CBD5E1",
+    hex_text: "#475569",
+    sort_rank: 5
+  };
+}
+
+function runIntegrityCheck_() {
+  const issues = [];
+  const checkSheets = [
+    { name: "03_TongHop_YVan", idCol: "paper_id" },
+    { name: "04_Web_15Truong_TTTrucTiep", idCol: "interaction_id" },
+    { name: "04b_TuongTac_GianTiep", idCol: "indirect_id" },
+    { name: "04c_NguyenPhuong_YHCT", idCol: "interaction_id" },
+    { name: "06_QuyTac_TinhTrang", idCol: "rule_id" }
+  ];
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  checkSheets.forEach(function (cfg) {
+    if (!ss.getSheetByName(cfg.name)) return;
+    const rows = readSheetObjects_(cfg.name);
+    rows.forEach(function (r) {
+      const id = r[cfg.idCol];
+      if (!id) return;
+      const status = (r["KIEM_TRA"] || "").trim();
+      if (status && !/OK$/i.test(status)) {
+        issues.push("• [" + cfg.name + " · dòng " + r._rowNum + "] " + id + " -> " + status);
+      }
+    });
+  });
+
+  const drugs = readSheetObjects_("01_TuDien_Thuoc").filter(function (r) { return r.drug_id && r.active === "Y"; });
+  const combos = readSheetObjects_("01b_BietDuoc_PhoiHop").filter(function (r) { return r.combo_id && r.active === "Y"; });
+  const herbs = readSheetObjects_("02_TuDien_DuocLieu").filter(function (r) { return r.herb_id && r.active === "Y"; });
+  const prods = readSheetObjects_("02b_ChePham_DuocLieu_PhoiHop").filter(function (r) { return r.herb_combo_id && r.active === "Y"; });
+  const tcm04c = readSheetObjects_("04c_NguyenPhuong_YHCT").filter(function (r) { return r.interaction_id; });
+  const tcmIn04c = {};
+  tcm04c.forEach(function (x) { if (x.tcm_id) tcmIn04c[x.tcm_id] = true; });
+  const tcms = readSheetObjects_("02c_BaiThuoc_YHCT").filter(function (r) { return r.tcm_id && (r.active === "Y" || tcmIn04c[r.tcm_id]); });
+  const direct = readSheetObjects_("04_Web_15Truong_TTTrucTiep").filter(function (r) { return r.interaction_id; });
+  const indirect = readSheetObjects_("04b_TuongTac_GianTiep").filter(function (r) { return r.indirect_id && (r.web_eligibility_check || "CÓ") === "CÓ"; });
+  const condRules = readSheetObjects_("06_QuyTac_TinhTrang").filter(function (r) { return r.rule_id; });
+
+  return {
+    issues: issues,
+    stats: {
+      drugs: drugs.length,
+      drugCombos: combos.length,
+      herbs: herbs.length,
+      herbProducts: prods.length,
+      tcmFormulas: tcms.length,
+      direct: direct.length,
+      indirect: indirect.length,
+      tcmDirect: tcm04c.length,
+      condRules: condRules.length
+    }
+  };
+}
+
+/* ==================== BUILD FULL V17 JSON PAYLOAD ==================== */
+function buildMasterPayloadV17_(includeAllDraftTcm) {
+  // 1. Drugs (01)
+  const drugById = {};
+  const drugByInnNorm = {};
+  const drugs = [];
+  readSheetObjects_("01_TuDien_Thuoc").forEach(function (r) {
+    if (!r.drug_id || r.active !== "Y") return;
+    const obj = {
+      drug_id: r.drug_id,
+      item_type: "DRUG_SINGLE",
+      disease_group: r.disease_group || "",
+      drug_class: r.drug_class || "",
+      drug_inn: r.drug_inn || "",
+      drug_inn_norm: normalizeVi_(r.drug_inn),
+      brand_names_vn: splitList_(r.brand_names_vn),
+      search_aliases: splitList_(r.search_aliases),
+      active: true,
+      notes: r.notes || "",
+      pd_effect_tags: splitList_(r.pd_effect_tags)
+    };
+    drugs.push(obj);
+    drugById[obj.drug_id] = obj;
+    drugByInnNorm[obj.drug_inn_norm] = obj;
+  });
+
+  // 2. Drug Combos FDC (01b)
+  const drug_combos = [];
+  readSheetObjects_("01b_BietDuoc_PhoiHop").forEach(function (r) {
+    if (!r.combo_id || r.active !== "Y") return;
+    const ids = splitList_(r.drug_ids);
+    const inns = splitList_(r.component_inns, /\s*\+\s*/);
+    const components = ids.map(function (id, i) {
+      const found = drugById[id];
+      const inn = found ? found.drug_inn : (inns[i] || id);
+      return { drug_id: id, drug_inn: inn, drug_inn_norm: normalizeVi_(inn) };
+    });
+    drug_combos.push({
+      combo_id: r.combo_id,
+      item_type: "DRUG_COMBO_FDC",
+      disease_group: r.disease_group || "",
+      brand_name: r.brand_name || "",
+      search_aliases: splitList_(r.search_aliases),
+      components: components,
+      common_strengths: splitList_(r.common_strengths),
+      active: true,
+      notes: r.notes || ""
+    });
+  });
+
+  // 3. Single Herbs (02)
+  const herbById = {};
+  const herbByNameNorm = {};
+  const herbs = [];
+  readSheetObjects_("02_TuDien_DuocLieu").forEach(function (r) {
+    if (!r.herb_id || r.active !== "Y") return;
+    const obj = {
+      herb_id: r.herb_id,
+      item_type: "HERB_SINGLE",
+      herb_name_vi: r.herb_name_vi || "",
+      herb_name_vi_norm: normalizeVi_(r.herb_name_vi),
+      herb_name_latin: r.herb_name_latin || "",
+      wfo_id: r.wfo_id || "",
+      folk_synonyms: splitList_(r.folk_synonyms),
+      search_aliases: splitList_(r.search_aliases),
+      tpbvsk_keywords: splitList_(r.tpbvsk_keywords),
+      part_used: r.part_used || "",
+      common_forms_vn: splitList_(r.common_forms_vn),
+      tcm_properties: r.tcm_properties || "",
+      active: true,
+      notes: r.notes || "",
+      pd_effect_tags: splitList_(r.pd_effect_tags)
+    };
+    herbs.push(obj);
+    herbById[obj.herb_id] = obj;
+    herbByNameNorm[obj.herb_name_vi_norm] = obj;
+  });
+
+  // 4. Prepared Herb Products / TPBVSK (02b)
+  const herb_products = [];
+  readSheetObjects_("02b_ChePham_DuocLieu_PhoiHop").forEach(function (r) {
+    if (!r.herb_combo_id || r.active !== "Y") return;
+    const ids = splitList_(r.herb_ids);
+    const mapped_herbs = [];
+    const unmapped_herbs = [];
+    ids.forEach(function (id) {
+      if (herbById[id]) {
+        mapped_herbs.push({
+          herb_id: id,
+          herb_name_vi: herbById[id].herb_name_vi,
+          herb_name_vi_norm: herbById[id].herb_name_vi_norm
+        });
+      } else {
+        unmapped_herbs.push(id);
+      }
+    });
+    herb_products.push({
+      herb_combo_id: r.herb_combo_id,
+      item_type: "HERB_PRODUCT_COMBO",
+      product_category: r.product_category || "TPBVSK",
+      target_group: r.target_group || "",
+      product_name: r.product_name || "",
+      search_aliases: splitList_(r.search_aliases),
+      mapped_herbs: mapped_herbs,
+      unmapped_herbs: unmapped_herbs,
+      extract_form_note: r.extract_form_note || "",
+      dosage_disclaimer: r.dosage_disclaimer || "",
+      active: true
+    });
+  });
+
+  // Đọc trước Sheet 04c để giữ đủ các bài thuốc YHCT có RCT nguyên phương (VD: TCM_13, TCM_14, TCM_15)
+  const raw04c = readSheetObjects_("04c_NguyenPhuong_YHCT").filter(function (r) { return !!r.interaction_id; });
+  const tcmIdsIn04c = {};
+  raw04c.forEach(function (r) { if (r.tcm_id) tcmIdsIn04c[r.tcm_id] = true; });
+
+  // 5. TCM Formulas (02c)
+  const tcm_formulas = [];
+  readSheetObjects_("02c_BaiThuoc_YHCT").forEach(function (r) {
+    if (!r.tcm_id) return;
+    const isActive = r.active === "Y";
+    const hasWholeFormula = !!tcmIdsIn04c[r.tcm_id];
+    if (!isActive && !hasWholeFormula && !includeAllDraftTcm) return;
+
+    const mappedIds = splitList_(r.mapped_herb_ids);
+    const mapped_herbs = mappedIds
+      .filter(function (id) { return !!herbById[id]; })
+      .map(function (id) {
+        return {
+          herb_id: id,
+          herb_name_vi: herbById[id].herb_name_vi,
+          herb_name_vi_norm: herbById[id].herb_name_vi_norm
+        };
+      });
+    const unmapped_herbs = splitList_(r.unmapped_herbs);
+    const totalCount = parseInt(r.total_herb_count, 10) || (mapped_herbs.length + unmapped_herbs.length);
+    const covPct = totalCount > 0 ? Math.round((mapped_herbs.length / totalCount) * 1000) / 10 : 0;
+    const isPatent = /thành phương|patent|tân lực đạt|cường lực định huyễn|dưỡng huyết thanh não/i.test((r.notes || "") + " " + (r.formula_name_vi || ""));
+
+    const tcmObj = {
+      tcm_id: r.tcm_id,
+      item_type: "TCM_FORMULA",
+      target_group: r.target_group || "",
+      formula_name_vi: r.formula_name_vi || "",
+      search_aliases: splitList_(r.search_aliases),
+      full_formula_herbs: splitList_(r.full_formula_herbs, /[,;]/),
+      mapped_herbs: mapped_herbs,
+      unmapped_herbs: unmapped_herbs,
+      total_herb_count: totalCount,
+      mapped_count: mapped_herbs.length,
+      mapping_coverage_pct: covPct,
+      whole_formula_ref: r.whole_formula_ref || "",
+      tcm_disclaimer: r.tcm_disclaimer || "",
+      active: true
+    };
+    if (isPatent) tcmObj.formula_category = "Thành phương YHCT";
+    if (!isActive) tcmObj.is_demo_draft = true;
+    if (r.notes) tcmObj.notes = r.notes;
+    tcm_formulas.push(tcmObj);
+  });
+
+  // 6. References Sheet 03
+  const ref03ById = {};
+  const refsByInteractionId = {};
+  readSheetObjects_("03_TongHop_YVan").forEach(function (r) {
+    if (!r.paper_id) return;
+    ref03ById[r.paper_id] = r;
+    if (r.interaction_id) {
+      if (!refsByInteractionId[r.interaction_id]) refsByInteractionId[r.interaction_id] = [];
+      refsByInteractionId[r.interaction_id].push(r);
+    }
+  });
+
+  // 7. Direct Interactions (04)
+  const direct_interactions = [];
+  const colorBreakdown = { RED: 0, YELLOW: 0, GREEN: 0, GRAY_DARK_PRECLINICAL: 0, GRAY_LIGHT_NO_DATA: 0 };
+  readSheetObjects_("04_Web_15Truong_TTTrucTiep").forEach(function (r) {
+    if (!r.interaction_id) return;
+    const dNorm = normalizeVi_(r.drug_inn);
+    const hNorm = normalizeVi_(r.herb_name_vi);
+    const drugObj = drugByInnNorm[dNorm] || {};
+    const herbObj = herbByNameNorm[hNorm] || {};
+    const priRef = r.paper_id ? (ref03ById[r.paper_id] || null) : null;
+    const ev = (r.evidence_level || (priRef ? priRef.evidence_level : "") || "").trim();
+    const uiBadge = buildUiBadge_(r.alert_level, ev);
+    if (colorBreakdown.hasOwnProperty(uiBadge.color_variant)) colorBreakdown[uiBadge.color_variant]++;
+
+    const primary_evidence = priRef
+      ? {
+          paper_id: priRef.paper_id,
+          source_id: priRef.source_id || r.source_id || "",
+          url: priRef.url || "",
+          citation_short: priRef.citation_short || r.citation_short || "",
+          study_model: priRef.study_model || r.study_model || "",
+          text_span: priRef.text_span || r.text_span || "",
+          full_pdf_or_status: priRef["Full_PDF_Hoac_TrangThai (Phụ)"] || r["Full_PDF_Hoac_TrangThai (Phụ)"] || ""
+        }
+      : null;
+
+    const supporting_evidence = (refsByInteractionId[r.interaction_id] || [])
+      .filter(function (x) { return x.paper_id !== r.paper_id; })
+      .map(function (sp) {
+        return {
+          paper_id: sp.paper_id,
+          citation_short: sp.citation_short || "",
+          source_id: sp.source_id || "",
+          url: sp.url || "",
+          evidence_level: sp.evidence_level || "",
+          study_model: sp.study_model || "",
+          full_pdf_or_status: sp["Full_PDF_Hoac_TrangThai (Phụ)"] || ""
+        };
+      });
+
+    direct_interactions.push({
+      interaction_id: r.interaction_id,
+      tier: "TIER_1_DIRECT",
+      pair_key: dNorm + "|" + hNorm,
+      disease_group: r.disease_group || "",
+      drug_id: drugObj.drug_id || "",
+      drug_inn: r.drug_inn || "",
+      herb_id: herbObj.herb_id || "",
+      herb_name_vi: r.herb_name_vi || "",
+      herb_name_latin: r.herb_name_latin || herbObj.herb_name_latin || "",
+      part_form_dosage: r.part_form_dosage || "",
+      active_compounds: splitList_(r.active_compounds, /[;,]/),
+      alert_level: uiBadge.color_group,
+      evidence_level: ev,
+      ui_badge: uiBadge,
+      mechanism: r.mechanism || "",
+      clinical_manifestation: r.clinical_manifestation || "",
+      patient_advice: r.patient_advice || "",
+      pharmacist_advice: r.pharmacist_advice || "",
+      pk_timing_note: r.pk_timing_note || "",
+      primary_evidence: primary_evidence,
+      supporting_evidence: supporting_evidence,
+      review_status: r.review_status || "",
+      is_verified_ok: /OK$/i.test(r.KIEM_TRA || "")
+    });
+  });
+
+  // 8. Indirect References (03b) & Indirect Interactions (04b)
+  const ref03bById = {};
+  readSheetObjects_("03b_YVan_CoChe_DonLe").forEach(function (r) {
+    if (r.paper_id) ref03bById[r.paper_id] = r;
+  });
+
+  const indirect_interactions = [];
+  const indLevelCounts = { Cao: 0, "Trung bình": 0, "Thấp": 0 };
+  readSheetObjects_("04b_TuongTac_GianTiep").forEach(function (r) {
+    if (!r.indirect_id) return;
+    if (r.web_eligibility_check && r.web_eligibility_check !== "CÓ") return;
+    const dNorm = normalizeVi_(r.drug_inn);
+    const hNorm = normalizeVi_(r.herb_name_vi);
+    const drugObj = drugByInnNorm[dNorm] || {};
+    const herbObj = herbByNameNorm[hNorm] || {};
+    const hRef = ref03bById[r.paper_herb_id] || {};
+    const dRef = ref03bById[r.paper_drug_id] || {};
+    const lvl = (r.indirect_warning_level || "Trung bình").trim();
+    if (indLevelCounts.hasOwnProperty(lvl)) indLevelCounts[lvl]++;
+    const sortRank = lvl === "Cao" ? 1 : (lvl === "Trung bình" ? 2 : 3);
+
+    indirect_interactions.push({
+      indirect_id: r.indirect_id,
+      tier: "TIER_2_INDIRECT",
+      pair_key: dNorm + "|" + hNorm,
+      disease_group: r.disease_group || "",
+      drug_id: drugObj.drug_id || "",
+      drug_inn: r.drug_inn || "",
+      herb_id: herbObj.herb_id || "",
+      herb_name_vi: r.herb_name_vi || "",
+      herb_name_latin: r.herb_name_latin || herbObj.herb_name_latin || "",
+      mechanism_domain: r.mechanism_domain || "",
+      bridge_target_m: r.bridge_target_m || "",
+      indirect_warning_level: lvl,
+      sort_rank: sortRank,
+      display_color: null,
+      color_status_note: "Chưa gắn màu cảnh báo (Nhóm Xám — Tầng 2)",
+      combined_evidence_min: r.combined_evidence_min || "",
+      herb_branch: {
+        paper_id: r.paper_herb_id || "",
+        direction: r.herb_direction || "",
+        evidence_level: r.evidence_herb || hRef.evidence_level || "",
+        source_label: r.herb_evidence_source || "",
+        text_span: r.herb_text_span || hRef.key_finding_en || "",
+        url: hRef.url || "",
+        full_pdf_or_status: hRef["Full_PDF_Hoac_TrangThai (Phụ)"] || ""
+      },
+      drug_branch: {
+        paper_id: r.paper_drug_id || "",
+        direction: r.drug_direction || "",
+        evidence_level: r.evidence_drug || dRef.evidence_level || "",
+        source_label: r.drug_evidence_source || "",
+        text_span: dRef.key_finding_en || "",
+        url: dRef.url || "",
+        full_pdf_or_status: dRef["Full_PDF_Hoac_TrangThai (Phụ)"] || ""
+      },
+      predicted_mechanism: r.predicted_mechanism || "",
+      patient_note: r.patient_note_gray || "",
+      pharmacist_note: r.pharmacist_note_gray || "",
+      review_status: r.review_status || ""
+    });
+  });
+
+  // 9. Sheet 04c (Nguyên phương YHCT — Tầng 1 ★)
+  const tcm_direct_interactions = [];
+  raw04c.forEach(function (r) {
+    const dNorm = normalizeVi_(r.drug_inn);
+    const drugObj = drugByInnNorm[dNorm] || {};
+    const uiBadge = buildUiBadge_(r.alert_level, r.evidence_level);
+    tcm_direct_interactions.push({
+      interaction_id: r.interaction_id,
+      tier: "TIER_1_TCM_WHOLE_FORMULA",
+      is_whole_formula: true,
+      pair_key: dNorm + "|" + (r.tcm_id || "").toLowerCase(),
+      disease_group: r.disease_group || "",
+      drug_id: drugObj.drug_id || "",
+      drug_inn: r.drug_inn || "",
+      tcm_id: r.tcm_id || "",
+      herb_name_vi: r.formula_name_vi || "",
+      herb_name_latin: r.formula_name_en_type || "",
+      part_form_dosage: r.part_form_dosage || "",
+      active_compounds: splitList_(r.active_compounds, /[;,]/),
+      alert_level: uiBadge.color_group,
+      evidence_level: r.evidence_level || "A",
+      ui_badge: uiBadge,
+      mechanism: r.mechanism || "",
+      clinical_manifestation: r.clinical_manifestation || "",
+      patient_advice: r.patient_advice || "",
+      pharmacist_advice: r.pharmacist_advice || "",
+      pk_timing_note: r.pk_timing_note || "",
+      primary_evidence: {
+        paper_id: r.paper_id || "",
+        source_id: r.source_id || "",
+        url: r.full_text_url || "",
+        citation_short: r.citation_short || "",
+        study_model: r.study_design_detail ? (r.study_model + " — " + r.study_design_detail) : (r.study_model || ""),
+        text_span: r.text_span || "",
+        full_pdf_or_status: r.full_text_url || ""
+      },
+      supporting_evidence: [],
+      review_status: r.review_status || "",
+      notes: r.notes || "",
+      is_verified_ok: /OK$/i.test(r.KIEM_TRA || "")
+    });
+  });
+
+  // 10. Sheet 06 (Quy tắc tình trạng người bệnh)
+  const condition_rules = [];
+  readSheetObjects_("06_QuyTac_TinhTrang").forEach(function (r) {
+    if (!r.rule_id) return;
+    condition_rules.push({
+      rule_id: r.rule_id,
+      condition_code: r.condition_code || "",
+      condition_name_vi: r.condition_name_vi || "",
+      match_type: r.match_type || "",
+      match_targets: splitList_(r.match_targets),
+      priority_level: r.priority_level || "Trung bình",
+      patient_note: r.patient_note || "",
+      pharmacist_note: r.pharmacist_note || "",
+      review_status: r.review_status || "",
+      notes: r.notes || ""
+    });
+  });
+
+  return {
+    metadata: {
+      generated_at_utc: new Date().toISOString(),
+      source_workbook: SpreadsheetApp.getActiveSpreadsheet().getName(),
+      export_mode: includeAllDraftTcm ? "preview" : "main",
+      counts: {
+        drugs_single_active: drugs.length,
+        drug_combos_fdc_active: drug_combos.length,
+        herbs_single_active: herbs.length,
+        herb_products_active: herb_products.length,
+        tcm_formulas_active: tcm_formulas.length,
+        direct_interactions_tier1: direct_interactions.length,
+        indirect_interactions_tier2: indirect_interactions.length,
+        tcm_direct_interactions_04c: tcm_direct_interactions.length,
+        condition_rules_06: condition_rules.length,
+        total_lookup_pairs: direct_interactions.length + indirect_interactions.length + tcm_direct_interactions.length
+      },
+      direct_color_breakdown: colorBreakdown,
+      indirect_level_breakdown_no_color: indLevelCounts
+    },
+    drugs: drugs,
+    drug_combos: drug_combos,
+    herbs: herbs,
+    herb_products: herb_products,
+    tcm_formulas: tcm_formulas,
+    direct_interactions: direct_interactions,
+    indirect_interactions: indirect_interactions,
+    tcm_direct_interactions: tcm_direct_interactions,
+    condition_rules: condition_rules
+  };
+}
