@@ -3,10 +3,13 @@
 // Chạy trực tiếp trên Node 18+/20+ (không cần npm install hay node_modules)
 
 exports.handler = async function (event) {
-  const headers = {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store"
-  };
+ const headers = {
+  "Content-Type": "application/json; charset=utf-8",
+  "Cache-Control": "no-store",
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS"
+};
 
   if (event.httpMethod === "OPTIONS") {
     return { statusCode: 204, headers, body: "" };
