@@ -5189,7 +5189,7 @@
       const entry = {
         id: h.herb_id, item_type: "HERB_SINGLE", badge_vi: "Dược liệu đơn", tagClass: "tag-herb",
         display_name: h.herb_name_vi, subtitle: h.herb_name_latin || "", priority: 100,
-        match_terms: dedupeTerms([h.herb_name_vi, ...(h.folk_synonyms || []), ...(h.search_aliases || []), h.herb_name_latin]),
+        match_terms: dedupeTerms([h.herb_name_vi, ...(h.folk_synonyms || []), ...(h.search_aliases || []), ...(h.tpbvsk_keywords || []), h.herb_name_latin]),
         raw: h
       };
       herbSingleBox.push(entry);
@@ -5532,19 +5532,51 @@
     const qNorm = normalizeVi(rawInput);
     if (!qNorm) return { ghostText: "", topMatch: null, suggestions: [] };
 
+    const hasPhrase = (hay, ndl) => (" " + hay + " ").indexOf(" " + ndl + " ") !== -1;
+    const qClean = cleanScanTerm(rawInput);
+    const qPart = qClean.replace(/^(?:la|re|cu|hat|qua|hoa|vo|than)\s+/, "").trim();
+    const cleanQueries = [];
+    [qClean, qPart].forEach(x => {
+      if (x && x.length >= 2 && x !== qNorm && !cleanQueries.includes(x)) cleanQueries.push(x);
+    });
+
     const scored = [];
     for (const item of boxItems) {
       let bestScore = -1;
       let bestTerm = null;
       for (let i = 0; i < item.match_terms.length; i++) {
         const term = item.match_terms[i];
-        if (term.norm.startsWith(qNorm)) {
-          const score = (i === 0 ? 1000 : 820) + item.priority - term.norm.length * 0.5;
-          if (score > bestScore) { bestScore = score; bestTerm = term; }
-        } else if (term.norm.includes(qNorm)) {
-          const score = 400 + item.priority - term.norm.length * 0.5;
-          if (score > bestScore) { bestScore = score; bestTerm = term; }
+        const tn = term.norm || "";
+        if (!tn) continue;
+        let score = -1;
+
+        if (tn.startsWith(qNorm)) {
+          score = (i === 0 ? 1000 : 820) + item.priority - tn.length * 0.5;
+        } else if (tn.includes(qNorm)) {
+          score = 400 + item.priority - tn.length * 0.5;
+        } else {
+          for (const qc of cleanQueries) {
+            if (tn === qc) score = Math.max(score, (i === 0 ? 780 : 720) + item.priority);
+            else if (qc.length >= 3 && tn.startsWith(qc)) score = Math.max(score, 640 + item.priority - tn.length * 0.5);
+            else if (qc.length >= 3 && tn.includes(qc)) score = Math.max(score, 360 + item.priority - tn.length * 0.5);
+          }
+          if (score < 350 && tn.length >= 4) {
+            if (hasPhrase(qNorm, tn) || cleanQueries.some(qc => hasPhrase(qc, tn))) {
+              score = Math.max(score, 320 + item.priority + Math.min(24, tn.length * 2));
+            }
+          }
+          if (score < 0) {
+            for (const qt of [qNorm, ...cleanQueries]) {
+              if (qt.length >= 5 && tn.length >= 5 && Math.abs(qt.length - tn.length) <= 2) {
+                const dist = levenshteinDist(qt, tn);
+                const maxD = qt.length < 8 ? 1 : 2;
+                if (dist <= maxD) score = Math.max(score, 260 + item.priority - dist * 30);
+              }
+            }
+          }
         }
+
+        if (score > bestScore) { bestScore = score; bestTerm = term; }
       }
       if (bestScore > 0) scored.push({ item, score: bestScore, matchedRaw: bestTerm.raw, matchedNorm: bestTerm.norm });
     }
@@ -8497,51 +8529,63 @@
 
   function cleanScanTerm(raw) {
     let s = normalizeVi(raw || "");
-    // Remove dosages & common Vietnamese extract/formulation prefixes that obscure herb/drug names
     s = s
-      .replace(/\b\d+(?:[.,]\d+)?\s*(?:mg|mcg|ug|g|gr|ml|iu|ui|%|vien|goi|ong|lan|ngay)\b/g, " ")
-      .replace(/\b(?:cao kho|cao long|cao mem|cao chiet|chiet xuat|dich chiet|tinh bot|bot min|bot|vien nang|vien nen|tra tui loc|nuoc sac|tuong duong|ham luong|thanh phan|hoat chat|la kho|re kho|cu kho|vo hat|hat|dai hoa)\b/g, " ")
+      .replace(/\b\d+(?:[.,]\d+)?(?:\s*\/\s*\d+(?:[.,]\d+)?)?\s*(?:mg|mcg|ug|g|gr|ml|l|iu|ui|%|mmol|vien|goi|ong|lan|ngay)\b/g, " ")
+      .replace(/\b(?:film[- ]?coated|enteric[- ]?coated|extended[- ]?release|sustained[- ]?release|prolonged[- ]?release|modified[- ]?release|chewable|effervescent|dispersible|tablets?|tabs?|capsules?|caps?|caplets?|pills?|syrup|suspension|solution|injection|sachets?|powder|extract|standardized|egb\s*761|xr|sr|er|cr|mr|dr|xl|od|retard)\b/g, " ")
+      .replace(/\b(?:cao chiet|cao kho|cao dac|cao long|cao mem|cao toan phan|cao dinh chuan|cao duoc lieu|chiet xuat|dich chiet|tinh chat|tinh bot|tinh dau|bot kho|bot min|bot|vien nen bao phim|vien nen|vien nang mem|vien nang cung|vien nang|vien sui|vien bao phim|vien bao duong|vien uong|tra tui loc|nuoc sac|tuong duong|ham luong|thanh phan|hoat chat|la kho|re kho|cu kho|vo hat|dai hoa)\b/g, " ")
       .replace(/[^a-z0-9\s]/g, " ")
       .replace(/\s+/g, " ")
       .trim();
+    const withoutSalt = s
+      .replace(/\b(?:dihydrochloride|hydrochloride|hcl|besylate|besilate|maleate|tartrate|succinate|fumarate|mesylate|citrate|phosphate|sulfate|sulphate|acetate|monohydrate|dihydrate|trihydrate|anhydrous|hemihydrate|sodium|natri|potassium|kali)\b/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (withoutSalt.length >= 3) s = withoutSalt;
+    const withoutPrefix = s.replace(/^(?:cao|vien|tra|nuoc)\s+/, "").trim();
+    if (withoutPrefix.length >= 3) s = withoutPrefix;
     return s;
   }
 
   function fuzzyMatchInPool(candidates, pool) {
     let bestItem = null;
     let bestScore = 0;
+    const hasPhrase = (hay, ndl) => (" " + hay + " ").indexOf(" " + ndl + " ") !== -1;
 
     for (const rawCand of candidates) {
       if (!rawCand) continue;
       const normFull = normalizeVi(rawCand);
       const normClean = cleanScanTerm(rawCand);
-      const queries = Array.from(new Set([normClean, normFull].filter(x => x && x.length >= 2)));
+      const normPart = normClean.replace(/^(?:la|re|cu|hat|qua|hoa|vo|than)\s+/, "").trim();
+      const queries = Array.from(new Set([normClean, normPart, normFull].filter(x => x && x.length >= 2)));
 
       for (const q of queries) {
         const qTokens = q.split(" ").filter(t => t.length >= 2);
         for (const item of pool) {
           for (const rawTerm of (item.match_terms || [item.display_name])) {
-            const term = normalizeVi(rawTerm);
+            const term = typeof rawTerm === "string"
+              ? normalizeVi(rawTerm)
+              : (rawTerm && rawTerm.norm ? rawTerm.norm : normalizeVi(rawTerm && rawTerm.raw ? rawTerm.raw : ""));
             if (!term || term.length < 2) continue;
 
             let score = 0;
             if (q === term) score = 100;
-            else if (q.includes(term) && term.length >= 3) score = 88 + Math.min(8, term.length);
-            else if (term.includes(q) && q.length >= 4) score = 80;
+            else if (term.length >= 4 && hasPhrase(q, term)) score = 88 + Math.min(8, term.length);
+            else if (q.length >= 4 && hasPhrase(term, q)) score = 80;
             else {
               const tTokens = term.split(" ").filter(t => t.length >= 2);
               const overlap = qTokens.filter(qt => tTokens.includes(qt)).length;
-              if (overlap > 0) {
+              if (overlap > 0 && (term.length >= 4 || qTokens.length === 1)) {
                 score = Math.round((overlap / Math.max(qTokens.length, tTokens.length)) * 78);
               }
-              if (score < 70 && Math.abs(q.length - term.length) <= 3 && q.length >= 5) {
+              if (score < 70 && Math.abs(q.length - term.length) <= 2 && q.length >= 5 && term.length >= 5) {
                 const dist = levenshteinDist(q, term);
                 const sim = 1 - dist / Math.max(q.length, term.length);
-                if (sim >= 0.78) score = Math.max(score, Math.round(sim * 86));
+                if (sim >= 0.80) score = Math.max(score, Math.round(sim * 86));
               }
             }
-            if (score > bestScore) {
-              bestScore = score;
+            const effScore = score + ((item.priority || 0) >= 100 ? 0.2 : 0);
+            if (effScore > bestScore) {
+              bestScore = effScore;
               bestItem = item;
             }
           }
